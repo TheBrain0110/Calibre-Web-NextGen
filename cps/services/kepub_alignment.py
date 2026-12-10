@@ -103,13 +103,63 @@ def span_book_percent(epub_path, kepub_path, source: str, span_id: str) -> Optio
     if sizes is None:
         return None
     (members, texts, offsets), index = found
+    scale = _crosspoint_scale(members, sizes)
+    return _book_percent(scale, texts, offsets, index) if scale else None
+
+
+def percent_to_span(epub_path, kepub_path, percent) -> Optional[tuple[str, str]]:
+    """``(document, span id)``: the span whose first character is nearest ``percent``.
+
+    The inverse of ``span_book_percent``: a reader at ``percent`` on
+    CrossPoint's measure is put on the start of the span nearest that place,
+    the earlier of two equally near. A percentage outside 0-100, and every
+    case where ``span_book_percent`` gives None, give None.
+    """
+    if isinstance(percent, bool) or not isinstance(percent, (int, float)) \
+            or not 0 <= percent <= 100:
+        return None
+    kepub = _kepub(kepub_path)
+    epub = _aligned_epub(epub_path, kepub) if kepub is not None else None
+    sizes = _member_sizes(epub_path) if epub is not None else None
+    if epub is None or sizes is None:
+        return None
+    scale = _crosspoint_scale(epub[0], sizes)
+    # Every span that holds text, by where it starts in the book's text. Only
+    # documents a Kobo's ``Location.Source`` can name are offered.
+    starts = [(document.offset + start, document.member, span_id)
+              for document in kepub.documents if document.member in kepub.by_member
+              for start, span_id in zip(document.starts, document.ids)]
+    if scale is None or not starts:
+        return None
+
+    def at(place):
+        return _book_percent(scale, epub[1], epub[2], place[0])
+
+    nearest = bisect_right(starts, percent, key=at)
+    before = max(nearest - 1, 0)
+    if nearest < len(starts) and at(starts[nearest]) - percent < percent - at(starts[before]):
+        before = nearest
+    return starts[before][1], starts[before][2]
+
+
+def _crosspoint_scale(members, sizes) -> Optional[tuple]:
+    """``(bytes before each spine document, bytes in all)``, CrossPoint's
+    measure of an EPUB, or None when a spine document's size is unknown."""
     weights = [sizes.get(member) for member in members]
-    total = sum(weights) if None not in weights else 0
+    if None in weights:
+        return None
+    before = list(accumulate(weights, initial=0))
+    return before, before[-1]
+
+
+def _book_percent(scale, texts, offsets, index: int) -> Optional[float]:
+    """CrossPoint's percentage (0-100) of the ``index``-th character of the text."""
+    before, total = scale
     if not total:
         return None
     k = bisect_right(offsets, index) - 1
     within = (index - offsets[k]) / len(texts[k]) if texts[k] else 0.0
-    return 100 * (sum(weights[:k]) + within * weights[k]) / total
+    return 100 * (before[k] + within * (before[k + 1] - before[k])) / total
 
 
 def _span_start(epub_path, kepub_path, source, span_id, *, allow_empty=False):

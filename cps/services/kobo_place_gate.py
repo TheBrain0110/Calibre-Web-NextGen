@@ -15,6 +15,7 @@ never treated as a receipt.
 """
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 
 from .. import logger, ub
 from .place_arbiter import Report, report_wins
@@ -562,17 +564,57 @@ def opened_kepub_identity(file):
         return None
 
 
-def koreader_span(book_id, document, progress):
-    """Convert only an XPointer known to address the current library EPUB.
+def _is_book_id_document(document, book_id):
+    """True when ``document`` is the decimal Calibre book id ``book_id``."""
+    if not isinstance(document, str) or not document.isascii() \
+            or not document.isdecimal() or len(document) > 18:
+        return False
+    try:
+        return int(document) == int(book_id)
+    except (TypeError, ValueError):
+        return False
+
+
+def _percentage_only_value(progress, percentage):
+    """The percentage of a position that names no XPointer, or ``None``."""
+    from ..progress_syncing.protocols.kosync import PERCENTAGE_ONLY_LOCATOR
+    if progress not in (None, "", PERCENTAGE_ONLY_LOCATOR) or isinstance(percentage, bool):
+        return None
+    try:
+        value = float(percentage)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and 0.0 <= value <= 100.0 else None
+
+
+def koreader_span(book_id, document, progress, *, percentage=None, proof_identity=None,
+                  bounded=False):
+    """Convert a shared KoSync position into the current library KEPUB's span.
+
+    The digest path needs no receiver proof. A numeric book id has no digest
+    to compare, and a percentage names no file-specific point, so both convert
+    only when the caller supplies ``proof_identity``: this Kobo's completed
+    download of the current library KEPUB. The returned identity is the KEPUB
+    the conversion used, so delivery still rechecks that proof per receiver.
+
+    ``bounded`` uses the resume workers' budget for a serve-time conversion;
+    on exhaustion the caller keeps today's held place.
 
     Return the span and the KEPUB identity used in the conversion. Replacing
     either file during conversion invalidates the result.
     """
     from .. import calibre_db
     from .koreader_position import file_digest, is_xpointer
-    from .kepub_alignment import xpointer_to_span
+    from .kepub_alignment import percent_to_span, xpointer_to_span
     from .parallel import run_blocking
-    if not is_xpointer(progress) or not isinstance(document, str):
+    xpointer = is_xpointer(progress)
+    if xpointer and not isinstance(document, str):
+        return None, None
+    percent = None if xpointer else _percentage_only_value(progress, percentage)
+    if not xpointer and percent is None:
+        return None, None
+    numeric = _is_book_id_document(document, book_id)
+    if (numeric or not xpointer) and proof_identity is None:
         return None, None
     book = calibre_db.get_book(int(book_id))
     if book is None:
@@ -583,16 +625,115 @@ def koreader_span(book_id, document, progress):
     def convert():
         try:
             before = (_file_identity(epub), _file_identity(kepub))
-            if file_digest(epub) != document.lower():
+            if proof_identity is not None and before[1] != proof_identity:
                 return None, None
-            found = xpointer_to_span(epub, kepub, progress)
+            if xpointer:
+                if not numeric and file_digest(epub) != document.lower():
+                    return None, None
+                found = xpointer_to_span(epub, kepub, progress)
+            else:
+                found = percent_to_span(epub, kepub, percent)
             if not found or before != (_file_identity(epub), _file_identity(kepub)):
                 return None, None
             source, span = found
             return {"Source": source, "Value": span, "Type": "KoboSpan"}, before[1]
         except (OSError, TypeError, ValueError):
             return None, None
+    if bounded:
+        from .kobo_resume import within_budget
+        return within_budget(convert) or (None, None)
     return run_blocking(convert)
+
+
+def _kosync_report_document(user_id, book_id, row):
+    """The document the accepted report was sent under, or ``None``.
+
+    The shared row is keyed on the book id, which erases whether the client
+    named the library EPUB (a digest) or the book (a decimal id). The device
+    journal keeps the document that the accepted report was sent under.
+    """
+    if not row.device_id:
+        return None
+    try:
+        from flask import current_app
+        from . import device_registry
+        device = device_registry.find_koreader_device(
+            user_id=user_id, device_id=row.device_id,
+            secret_key=current_app.secret_key)
+        if device is None:
+            return None
+        journal = ub.session.query(ub.DeviceReadingPosition).filter_by(
+            device_id=device.id, book_id=int(book_id)).one_or_none()
+        if (journal is None or journal.location_source is None
+                or journal.location_value != row.progress):
+            return None
+        return journal.location_source
+    except (RuntimeError, AttributeError, TypeError, ValueError, SQLAlchemyError):
+        log.debug("Could not read the KoSync report's document", exc_info=True)
+        return None
+
+
+def _kosync_source_position(book, bookmark):
+    """``(row, document)`` for the KoSync row behind a shared bookmark."""
+    if bookmark.progress_percent is None:
+        return None
+    try:
+        from ..progress_syncing.models import KOSyncProgress
+        from ..progress_syncing.protocols.kosync import WEB_READER_DEVICE
+        from .koreader_position import KOBO_DEVICE
+        state = ub.session.get(ub.KoboReadingState, bookmark.kobo_reading_state_id)
+        if state is None:
+            return None
+        row = ub.session.query(KOSyncProgress).filter_by(
+            user_id=state.user_id, document=str(book.id)).one_or_none()
+        if (row is None or row.percentage is None
+                or row.device in (WEB_READER_DEVICE, KOBO_DEVICE)):
+            return None
+        if abs(float(row.percentage) - float(bookmark.progress_percent)) > 1e-6:
+            return None
+        return row, _kosync_report_document(state.user_id, book.id, row)
+    except (AttributeError, TypeError, ValueError, SQLAlchemyError):
+        log.debug("Could not read the KoSync source of a shared Kobo place",
+                  exc_info=True)
+        return None
+
+
+def _serve_kosync_span(book, bookmark, receiver_identity):
+    """``(Location, KEPUB identity, held reason)`` for a shared KoSync place.
+
+    Computed at serve time and never persisted: a numeric book id and a
+    percentage are only as exact as this request's KEPUB proof allows.
+    """
+    from ..progress_syncing.protocols.kosync import PERCENTAGE_ONLY_LOCATOR
+    from .koreader_position import is_xpointer
+    source = _kosync_source_position(book, bookmark)
+    if source is None:
+        return None, None, None
+    row, document = source
+    if receiver_identity is None:
+        return None, None, ("this Kobo has not proven it holds the library KEPUB, so "
+                            "the shared KoSync place cannot be placed exactly")
+    if is_xpointer(row.progress):
+        if document is None:
+            return None, None, ("the KoSync client's file identity is not recorded, so "
+                                "the shared XPointer cannot be proven to address this "
+                                "library's EPUB")
+        location, identity = koreader_span(
+            book.id, document, row.progress, proof_identity=receiver_identity,
+            bounded=True)
+        if location is not None:
+            return location, identity, None
+        return None, None, ("the shared XPointer does not address this library's EPUB, "
+                            "so it cannot be placed in this Kobo's KEPUB")
+    if row.progress not in (None, "", PERCENTAGE_ONLY_LOCATOR):
+        return None, None, "the shared KoSync place has no XPointer or percentage to convert"
+    location, identity = koreader_span(
+        book.id, row.document, row.progress, percentage=row.percentage,
+        proof_identity=receiver_identity, bounded=True)
+    if location is not None:
+        return location, identity, None
+    return None, None, ("the shared percentage has no span in this library's KEPUB, "
+                        "so it cannot be placed exactly")
 
 
 def clear_echo_guard(device_id, book_id=None, *, session=None):
@@ -687,6 +828,11 @@ def delivery_bookmark(book, bookmark, response, device_id):
     freeze the sender's completed-download proof at that same seam. Receiver
     proof is rechecked here, including replay; a later sender download cannot
     validate an earlier report. No held Location means no shared bookmark.
+
+    A place a KoSync client shared without a span the bookmark can hold -- an
+    XPointer it reported under the book's id, or a percentage alone -- is put
+    on a span of the KEPUB this Kobo provably holds as it is served
+    (``_serve_kosync_span``), and is never stored.
     """
     own = ub.session.query(ub.DeviceReadingPosition).filter_by(
         device_id=int(device_id), book_id=int(book.id)).one_or_none()
@@ -708,6 +854,17 @@ def delivery_bookmark(book, bookmark, response, device_id):
         response = _with_kobo_percentage(book, bookmark, response)
         _log_delivery(book, device_id, "exact shared place", response)
         return response
+    kosync_reason = None
+    if receiver_identity is not None:
+        converted, _identity, kosync_reason = _serve_kosync_span(
+            book, bookmark, receiver_identity)
+        if converted is not None:
+            clear_echo_guard(device_id, book.id)
+            response = _span_percentage(book, converted, response)
+            response = dict(response)
+            response["Location"] = converted
+            _log_delivery(book, device_id, "exact shared place from KoSync", response)
+            return response
     if own is not None and own.location_value:
         held = own
     elif bookmark.shared_from_koreader:
@@ -722,7 +879,8 @@ def delivery_bookmark(book, bookmark, response, device_id):
     # No shared place has ever been written, so no inexact delivery to arm.
     if bookmark.progress_percent is None and not bookmark.location_value:
         return None
-    held_reason = (_held_reason(device_id, book, bookmark, receiver_identity)
+    held_reason = (_held_reason(device_id, book, bookmark, receiver_identity,
+                                kosync_reason)
                    if log.isEnabledFor(logging.DEBUG) else None)
     table = ub.KoboPlaceEchoGuard.__table__
     values = dict(device_id=int(device_id), book_id=int(book.id),
@@ -757,14 +915,22 @@ def _with_kobo_percentage(book, bookmark, response):
     KEPUB document, so the same place is 26% in one and 16% in the other, and
     the shelf showed the web's figure until the book was opened (#2821).
     """
-    from .kepub_alignment import kobo_progress_percent
-    from ..kobo import _clean_progress
     if not bookmark.shared_from_koreader:
         return response  # a Kobo's own report is already in its own terms
+    return _span_percentage(book, {
+        "Source": bookmark.location_source,
+        "Value": bookmark.location_value,
+    }, response)
+
+
+def _span_percentage(book, location, response):
+    """``response`` with the Kobo's own percentage at ``location``'s span."""
+    from .kepub_alignment import kobo_progress_percent
+    from ..kobo import _clean_progress
     try:
         _epub, kepub = _book_paths(book)
-        percent = (kobo_progress_percent(kepub, bookmark.location_source,
-                                         bookmark.location_value) if kepub else None)
+        percent = (kobo_progress_percent(kepub, location.get("Source"),
+                                         location.get("Value")) if kepub else None)
     except Exception:  # the shared figure is still a fair answer
         log.debug("Could not work out the Kobo's percentage", exc_info=True)
         return response
@@ -775,16 +941,19 @@ def _with_kobo_percentage(book, bookmark, response):
     return response
 
 
-def _held_reason(device_id, book, bookmark, receiver_identity):
+def _held_reason(device_id, book, bookmark, receiver_identity, kosync_reason=None):
     """Why a Kobo was not sent the shared span (#2804). DEBUG only."""
     try:
-        return "held: " + _held_cause(device_id, book, bookmark, receiver_identity)
+        return "held: " + _held_cause(device_id, book, bookmark, receiver_identity,
+                                     kosync_reason)
     except Exception:  # a diagnostic must never fail a sync
         log.debug("Could not explain the held Kobo place", exc_info=True)
         return "held: reason unavailable"
 
 
-def _held_cause(device_id, book, bookmark, receiver_identity):
+def _held_cause(device_id, book, bookmark, receiver_identity, kosync_reason=None):
+    if kosync_reason is not None:
+        return kosync_reason
     if receiver_identity is None:
         _epub, path = _book_paths(book)
         if _readable_kepub_identity(path) is None:

@@ -222,6 +222,47 @@ def exact_resume(book_id, source, kind, value, *, wait=True, kepub_identity=None
     return result[0] if result else None
 
 
+def within_budget(fn, budget=None):
+    """``fn()`` on a daemon worker, or ``None`` if it does not finish in time.
+
+    For a best-effort conversion a sync needs now (the place gate's
+    ``delivery_bookmark``). It shares the resume workers' slots and their
+    budget (``KEPUB_RESUME_TIMEOUT_SECONDS`` unless ``budget`` says another),
+    so a stalled filesystem still occupies at most those two workers and no
+    sync queues behind one. A worker that outlives its caller keeps its slot
+    until it finishes; what it caches, the next ask finds warm.
+    """
+    budget = KEPUB_RESUME_TIMEOUT_SECONDS if budget is None else budget
+    if not _SLOTS.acquire(blocking=False):
+        return None
+    done = threading.Event()
+    result = []
+
+    def worker():
+        try:
+            result.append(fn())
+        except Exception:
+            log.debug('Could not convert a reading place', exc_info=True)
+        finally:
+            done.set()
+            _SLOTS.release()
+
+    try:
+        threading.Thread(target=worker, name='kobo-place', daemon=True).start()
+    except Exception:
+        _SLOTS.release()
+        log.debug('Could not start a reading place conversion', exc_info=True)
+        return None
+    deadline = time.monotonic() + budget
+    while not done.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log.debug('A reading place conversion exceeded its budget of %s seconds', budget)
+            return None
+        cooperative_sleep(min(0.001, remaining))
+    return result[0] if result else None
+
+
 def _library_paths(book_id):
     # No SQLAlchemy session is shared across threads. Both metadata lookup and
     # file access happen here, never on the request/hub thread.

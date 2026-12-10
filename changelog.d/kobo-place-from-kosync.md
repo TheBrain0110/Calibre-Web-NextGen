@@ -1,0 +1,3 @@
+### Fixed
+
+- **A reading position that arrived over KOReader sync now lands on the right page on a Kobo.** The device could only seek to a Kobo span, so a place reported by KOReader or a CrossPoint reader reached it as a bare percentage: the shelf number moved while the book opened where it was last closed, and closing it put the number back. The shared position is now converted into the Kobo's own span — from the KOReader XPointer when the requesting Kobo provably holds the same file, and from the percentage against the KEPUB's own text positions otherwise. When neither proof holds, the Kobo keeps its own place with the newer percentage, exactly as before.
