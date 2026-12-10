@@ -116,6 +116,14 @@ def register_blueprints(app):
     app.register_blueprint(api_v1)
     app.register_blueprint(spa)
     if kobo_available:
+        # Operator-gated scaffold (cps/kobo_store.py; kobo_store.ENABLE_ENV).
+        # Inert unless that variable is set, and it has to be offered before
+        # the kobo blueprint: it only outranks the storefront handlers in
+        # cps/kobo.py by being registered first.
+        if os.environ.get("CWNG_KOBO_STORE_CATALOG_STUB"):
+            from .kobo_store import register_if_enabled
+
+            register_if_enabled(app)
         app.register_blueprint(kobo)
         app.register_blueprint(kobo_auth)
         if not getattr(kobo, "_cps_rate_limit_registered", False):
