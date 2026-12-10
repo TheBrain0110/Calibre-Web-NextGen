@@ -58,6 +58,7 @@ def register_blueprints(app):
     from .remotelogin import remotelogin
     from .progress_syncing.protocols.kosync import kosync
     from .duplicates import duplicates
+    from .fanfic_updates import fanfic_updates
     from .api import api_v1
     from .spa import spa
     try:
@@ -113,6 +114,7 @@ def register_blueprints(app):
     app.register_blueprint(annotations_bp)
     app.register_blueprint(kosync)
     app.register_blueprint(duplicates)
+    app.register_blueprint(fanfic_updates)
     app.register_blueprint(api_v1)
     app.register_blueprint(spa)
     if kobo_available:

@@ -357,6 +357,7 @@ from . import upload   # noqa: E402,F401
 from . import admin    # noqa: E402,F401
 from . import info     # noqa: E402,F401
 from . import duplicates  # noqa: E402,F401
+from . import fanfic_updates  # noqa: E402,F401
 from . import magicshelves  # noqa: E402,F401
 from . import columns  # noqa: E402,F401
 from . import cc_values  # noqa: E402,F401
