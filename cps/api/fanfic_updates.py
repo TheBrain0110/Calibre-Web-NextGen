@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Admin endpoints for checking and updating fanfic EPUBs.
 
-The work itself runs on the existing worker queue, so progress and cancellation
-stay visible through /api/v1/tasks and /api/v1/tasks/<id>/cancel. These views
-only start a run, list candidates, and expose the latest run's per-book results.
+Runs are ordinary worker tasks, so progress and cancellation stay visible
+through /api/v1/tasks and /api/v1/tasks/<id>/cancel. These views only queue a
+run, list candidates with their cached check result, and expose every run's
+per-book results — several runs may be queued at once and each keeps its own
+status.
 """
 
 from flask import jsonify, request
@@ -14,8 +16,7 @@ from .. import logger
 from ..cw_login import current_user
 from ..usermanagement import login_required_if_no_ano
 from ..services import fanfic_updates
-from ..services.worker import (STAT_CANCELLED, STAT_ENDED, STAT_FAIL,
-                               STAT_FINISH_SUCCESS, WorkerThread)
+from ..services.worker import WorkerThread
 from ..tasks.fanfic_update import TaskFanficUpdate
 
 log = logger.create()
@@ -34,34 +35,21 @@ def _require_admin():
 
 
 def _fanfic_tasks():
+    """Every fanfic run the worker still knows about, oldest first."""
     return [
         task for __, __, __, task, __ in WorkerThread.get_instance().tasks
         if isinstance(task, TaskFanficUpdate)
     ]
 
 
-def _latest_task():
-    tasks = _fanfic_tasks()
-    return tasks[-1] if tasks else None
-
-
-def _active_task():
-    for task in reversed(_fanfic_tasks()):
-        if task.stat not in (STAT_FAIL, STAT_FINISH_SUCCESS, STAT_ENDED, STAT_CANCELLED):
-            return task
-    return None
-
-
 def _task_payload(task):
-    if task is None:
-        return None
     return {
         "task_id": str(task.id),
+        "mode": getattr(task, "mode", fanfic_updates.MODE_CHECK),
         "status": task.stat,
         "progress": task.progress,
         "message": str(task.message or ""),
         "error": str(task.error) if task.error else "",
-        "force": bool(getattr(task, "force", False)),
         "processed": int(getattr(task, "processed", 0)),
         "total": int(getattr(task, "total", 0)),
         "counts": {
@@ -69,8 +57,27 @@ def _task_payload(task):
             "unchanged": int(getattr(task, "unchanged", 0)),
             "unsupported": int(getattr(task, "unsupported", 0)),
             "failed": int(getattr(task, "failed", 0)),
+            "from_cache": int(getattr(task, "from_cache", 0)),
         },
         "results": list(getattr(task, "results", [])),
+    }
+
+
+def _runs_payload():
+    return [_task_payload(task) for task in reversed(_fanfic_tasks())]
+
+
+def _cache_payload(candidate):
+    """The cached check result for a candidate, or ``None``."""
+    entry = fanfic_updates.read_cache_entry(candidate.book_id)
+    if not entry:
+        return None
+    return {
+        "status": entry.get("status"),
+        "message": entry.get("message") or "",
+        "fetched_at": entry.get("fetched_at"),
+        "has_epub": bool(entry.get("has_epub")),
+        "current": fanfic_updates.cache_entry_is_current(entry, candidate.epub_path),
     }
 
 
@@ -82,21 +89,25 @@ def _candidate_payload(candidate, results_by_book):
         "site": candidate.site,
         "has_epub": bool(candidate.epub_path),
         "last_result": result,
+        "cache": _cache_payload(candidate),
     }
 
 
-def _results_by_book(task):
-    return {
-        int(result["book_id"]): result
-        for result in getattr(task, "results", [])
-        if result.get("book_id") is not None
-    }
+def _results_by_book():
+    """Latest per-book result across every run, newest run wins."""
+    results = {}
+    for task in _fanfic_tasks():
+        for result in getattr(task, "results", []):
+            book_id = result.get("book_id")
+            if book_id is not None:
+                results[int(book_id)] = result
+    return results
 
 
 @api_v1.route("/admin/fanfic-updates")
 @login_required_if_no_ano
 def admin_fanfic_updates():
-    """Candidate books plus the latest run's per-book state."""
+    """Candidates with their cached check result, plus every run."""
     guard = _require_admin()
     if guard:
         return guard
@@ -107,18 +118,17 @@ def admin_fanfic_updates():
         log.error_or_exception("Could not list fanfic update candidates: %s", error)
         return _err("library_unavailable", "Could not read the Calibre library", 503)
 
-    task = _latest_task()
-    results_by_book = _results_by_book(task)
+    results_by_book = _results_by_book()
     return jsonify({
         "items": [_candidate_payload(item, results_by_book) for item in candidates],
-        "last_run": _task_payload(task),
+        "runs": _runs_payload(),
     })
 
 
 @api_v1.route("/admin/fanfic-updates/runs/<task_id>")
 @login_required_if_no_ano
 def admin_fanfic_update_run(task_id):
-    """One run's status and results, for polling after POST /run."""
+    """One run's status and results."""
     guard = _require_admin()
     if guard:
         return guard
@@ -131,12 +141,20 @@ def admin_fanfic_update_run(task_id):
 @api_v1.route("/admin/fanfic-updates/run", methods=["POST"])
 @login_required_if_no_ano
 def admin_fanfic_update_run_start():
-    """Queue a check (``force`` false) or forced update for all/selected books."""
+    """Queue a ``check`` or ``update`` run for all or the selected books.
+
+    Runs are queued, not rejected: several checks can wait behind each other
+    and each keeps its own status.
+    """
     guard = _require_admin()
     if guard:
         return guard
 
     data = request.get_json(silent=True) or {}
+    mode = str(data.get("mode") or fanfic_updates.MODE_CHECK).strip().lower()
+    if mode not in fanfic_updates.MODES:
+        return _err("invalid_request", "mode must be 'check' or 'update'", 400)
+
     raw_book_ids = data.get("book_ids")
     book_ids = None
     if raw_book_ids is not None:
@@ -153,19 +171,11 @@ def admin_fanfic_update_run_start():
         if not book_ids:
             return _err("invalid_request", "Select at least one book", 400)
 
-    active = _active_task()
-    if active is not None:
-        return jsonify({
-            "success": True,
-            "queued": False,
-            "already_running": True,
-            "task_id": str(active.id),
-        })
-
-    task = TaskFanficUpdate(book_ids=book_ids, force=bool(data.get("force")))
+    task = TaskFanficUpdate(book_ids=book_ids, mode=mode)
     WorkerThread.add(current_user.name, task)
     return jsonify({
         "success": True,
         "queued": True,
+        "mode": mode,
         "task_id": str(task.id),
     }), 202

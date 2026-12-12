@@ -6,19 +6,38 @@
      style="padding-inline: 2rem !important;">
   <h2>{{_('Fanfic Updates')}}</h2>
   <p class="text-muted">
-    {{_('Books with a supported fanfiction URL or the FanFiction/Serial tag are updated in place with the FanFicFare Calibre plugin. Updated books have their stale derived KEPUB removed so the next Kobo sync rebuilds it.')}}
+    {{_('Books with a supported fanfiction URL or the FanFiction/Serial tag are listed below. Checking fetches into a cached copy and leaves the library alone; updating installs what the last check already fetched and only fetches again when there is nothing usable cached. Applying an update removes the stale derived KEPUB and marks the book changed so the next Kobo sync rebuilds it.')}}
   </p>
 
   <div style="display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem;">
     <button type="button" class="btn btn-default" id="fanfic-check-selected">{{_('Check selected')}}</button>
-    <button type="button" class="btn btn-primary" id="fanfic-update-selected">{{_('Update selected now')}}</button>
+    <button type="button" class="btn btn-primary" id="fanfic-update-selected">{{_('Update selected')}}</button>
     <button type="button" class="btn btn-default" id="fanfic-check-all">{{_('Check all')}}</button>
-    <button type="button" class="btn btn-primary" id="fanfic-update-all">{{_('Update all now')}}</button>
+    <button type="button" class="btn btn-primary" id="fanfic-update-all">{{_('Update all')}}</button>
     <a class="btn btn-link" href="{{ url_for('tasks.get_tasks_status') }}">{{_('View background tasks')}}</a>
   </div>
 
   <div id="fanfic-run-summary" class="alert alert-info">{{_('Loading candidates…')}}</div>
 
+  <h3>{{_('Runs')}}</h3>
+  <div style="overflow-x: auto;">
+    <table class="table table-striped table-hover" id="fanfic-runs">
+      <thead>
+        <tr>
+          <th>{{_('Run')}}</th>
+          <th>{{_('Action')}}</th>
+          <th>{{_('Status')}}</th>
+          <th>{{_('Progress')}}</th>
+          <th>{{_('Result')}}</th>
+        </tr>
+      </thead>
+      <tbody id="fanfic-run-rows">
+        <tr><td colspan="5" class="text-center text-muted">{{_('No runs yet.')}}</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>{{_('Candidates')}}</h3>
   <div style="overflow-x: auto;">
     <table class="table table-striped table-hover">
       <thead>
@@ -27,12 +46,13 @@
           <th>{{_('Title')}}</th>
           <th>{{_('Site')}}</th>
           <th>{{_('EPUB')}}</th>
-          <th>{{_('Last result')}}</th>
+          <th>{{_('Cached check')}}</th>
+          <th>{{_('Last run result')}}</th>
           <th>{{_('Actions')}}</th>
         </tr>
       </thead>
       <tbody id="fanfic-candidate-rows">
-        <tr><td colspan="6" class="text-center text-muted">{{_('Loading…')}}</td></tr>
+        <tr><td colspan="7" class="text-center text-muted">{{_('Loading…')}}</td></tr>
       </tbody>
     </table>
   </div>
@@ -46,10 +66,12 @@
   var api = root.dataset.api;
   var runApi = root.dataset.runApi;
   var tbody = document.getElementById("fanfic-candidate-rows");
+  var runRows = document.getElementById("fanfic-run-rows");
   var summary = document.getElementById("fanfic-run-summary");
   var candidates = [];
+  var runs = [];
   var pollTimer = null;
-  var busy = false;
+  var POLL_MS = 2000;
 
   var STATUS = {
     0: {{ _('Waiting')|tojson }},
@@ -64,6 +86,10 @@
     unchanged: {{ _('No new chapters')|tojson }},
     unsupported: {{ _('Unsupported site')|tojson }},
     failed: {{ _('Failed')|tojson }}
+  };
+  var MODE_LABELS = {
+    check: {{ _('Check')|tojson }},
+    update: {{ _('Update')|tojson }}
   };
 
   function esc(value) {
@@ -91,20 +117,24 @@
     return '<span class="label ' + resultClass(result.status) + '">' + esc(label) + '</span>' + message;
   }
 
-  function applyRunResults(run) {
-    if (!run || !run.results) return;
-    var byBook = {};
-    run.results.forEach(function (result) { byBook[result.book_id] = result; });
-    candidates.forEach(function (item) {
-      if (Object.prototype.hasOwnProperty.call(byBook, item.book_id)) {
-        item.last_result = byBook[item.book_id];
-      }
-    });
+  function cacheHtml(cache) {
+    if (!cache) return '<span class="text-muted">' + {{ _('Not checked')|tojson }} + '</span>';
+    var html = resultHtml({status: cache.status, message: cache.message});
+    if (!cache.current) {
+      html += ' <span class="label label-warning">' + {{ _('Stale')|tojson }} + '</span>';
+    }
+    if (cache.has_epub && cache.current) {
+      html += ' <span class="label label-info">' + {{ _('Ready to apply')|tojson }} + '</span>';
+    }
+    if (cache.fetched_at) {
+      html += ' <small class="text-muted">' + esc(new Date(cache.fetched_at * 1000).toLocaleString()) + '</small>';
+    }
+    return html;
   }
 
   function renderRows() {
     if (!candidates.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">' +
+      tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">' +
         {{ _('No updatable fanfic books found.')|tojson }} + '</td></tr>';
       return;
     }
@@ -114,6 +144,7 @@
         '<td>' + esc(item.title) + '</td>' +
         '<td>' + esc(item.site) + '</td>' +
         '<td>' + (item.has_epub ? '<span class="label label-success">' + {{ _('Yes')|tojson }} + '</span>' : '<span class="label label-danger">' + {{ _('Missing')|tojson }} + '</span>') + '</td>' +
+        '<td>' + cacheHtml(item.cache) + '</td>' +
         '<td>' + resultHtml(item.last_result) + '</td>' +
         '<td style="white-space: nowrap;">' +
           '<button type="button" class="btn btn-xs btn-default fanfic-check" data-book-id="' + esc(item.book_id) + '">' + {{ _('Check')|tojson }} + '</button> ' +
@@ -123,37 +154,59 @@
     }).join("");
   }
 
-  function renderSummary(run) {
-    if (!run) {
+  function runResultText(run) {
+    var counts = run.counts || {};
+    var text = (counts.updated || 0) + " " + {{ _('updated')|tojson }} + ", " +
+      (counts.unchanged || 0) + " " + {{ _('unchanged')|tojson }} + ", " +
+      (counts.unsupported || 0) + " " + {{ _('unsupported')|tojson }} + ", " +
+      (counts.failed || 0) + " " + {{ _('failed')|tojson }};
+    if (counts.from_cache) {
+      text += " · " + counts.from_cache + " " + {{ _('from cache')|tojson }};
+    }
+    if (run.error) text += " — " + run.error;
+    return text;
+  }
+
+  function renderRuns() {
+    if (!runs.length) {
+      runRows.innerHTML = '<tr><td colspan="5" class="text-center text-muted">' +
+        {{ _('No runs yet.')|tojson }} + '</td></tr>';
+      return;
+    }
+    runRows.innerHTML = runs.map(function (run) {
+      var shortId = String(run.task_id || "").slice(0, 8);
+      var progress = (run.processed || 0) + "/" + (run.total || 0) +
+        " (" + Math.round((run.progress || 0) * 100) + "%)";
+      return '<tr>' +
+        '<td><code>' + esc(shortId) + '</code></td>' +
+        '<td>' + esc(MODE_LABELS[run.mode] || run.mode) + '</td>' +
+        '<td>' + esc(STATUS[run.status] || run.status) + '</td>' +
+        '<td>' + esc(progress) + '</td>' +
+        '<td>' + esc(runResultText(run)) + '</td>' +
+      '</tr>';
+    }).join("");
+  }
+
+  function renderSummary() {
+    var active = runs.filter(function (run) { return !isTerminal(run.status); });
+    if (active.length) {
+      summary.className = "alert alert-info";
+      summary.textContent = active.length + " " + {{ _('run(s) in progress or queued.')|tojson }};
+      return;
+    }
+    if (!runs.length) {
       summary.className = "alert alert-info";
       summary.textContent = {{ _('No fanfic update run has been started yet.')|tojson }};
       return;
     }
-    var counts = run.counts || {};
-    var text = (STATUS[run.status] || run.status) + " — " +
-      (run.processed || 0) + "/" + (run.total || 0) + " · " +
-      (counts.updated || 0) + " " + {{ _('updated')|tojson }} + ", " +
-      (counts.unchanged || 0) + " " + {{ _('unchanged')|tojson }} + ", " +
-      (counts.unsupported || 0) + " " + {{ _('unsupported')|tojson }} + ", " +
-      (counts.failed || 0) + " " + {{ _('failed')|tojson }};
-    if (run.message) text += " — " + run.message;
-    if (run.error) text += " — " + run.error;
-    summary.className = "alert " + (Number(run.status) === 1 ? "alert-danger" :
-      (isTerminal(run.status) ? "alert-success" : "alert-info"));
-    summary.textContent = text;
+    var latest = runs[0];
+    summary.className = "alert " + (Number(latest.status) === 1 ? "alert-danger" : "alert-success");
+    summary.textContent = (STATUS[latest.status] || latest.status) + " — " + runResultText(latest);
   }
 
-  function setBusy(value) {
-    busy = value;
-    ["fanfic-check-selected", "fanfic-update-selected", "fanfic-check-all",
-     "fanfic-update-all"].forEach(function (id) {
-      document.getElementById(id).disabled = value;
-    });
-  }
-
-  function selectedIds() {
-    return Array.prototype.slice.call(document.querySelectorAll(".fanfic-select:checked"))
-      .map(function (input) { return Number(input.value); });
+  function scheduleRefresh() {
+    if (pollTimer) window.clearTimeout(pollTimer);
+    pollTimer = window.setTimeout(refresh, POLL_MS);
   }
 
   function refresh() {
@@ -162,11 +215,12 @@
       return response.json();
     }).then(function (data) {
       candidates = data.items || [];
-      applyRunResults(data.last_run);
+      runs = data.runs || [];
       renderRows();
-      renderSummary(data.last_run);
-      if (data.last_run && !isTerminal(data.last_run.status)) {
-        poll(data.last_run.task_id);
+      renderRuns();
+      renderSummary();
+      if (runs.some(function (run) { return !isTerminal(run.status); })) {
+        scheduleRefresh();
       }
     }).catch(function (error) {
       summary.className = "alert alert-danger";
@@ -174,35 +228,8 @@
     });
   }
 
-  function poll(taskId) {
-    if (!taskId) return;
-    if (pollTimer) window.clearTimeout(pollTimer);
-    cwaFetch(api + "/runs/" + encodeURIComponent(taskId)).then(function (response) {
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      return response.json();
-    }).then(function (data) {
-      var run = data.run;
-      applyRunResults(run);
-      renderRows();
-      renderSummary(run);
-      if (run && !isTerminal(run.status)) {
-        setBusy(true);
-        pollTimer = window.setTimeout(function () { poll(taskId); }, 1500);
-      } else {
-        setBusy(false);
-        refresh();
-      }
-    }).catch(function (error) {
-      setBusy(false);
-      summary.className = "alert alert-danger";
-      summary.textContent = {{ _('Could not read the fanfic update run')|tojson }} + ": " + error.message;
-    });
-  }
-
-  function startRun(bookIds, force) {
-    if (busy) return;
-    setBusy(true);
-    var body = {force: !!force};
+  function startRun(bookIds, mode) {
+    var body = {mode: mode};
     if (bookIds) body.book_ids = bookIds;
     cwaFetch(runApi, {
       method: "POST",
@@ -213,38 +240,38 @@
         if (!response.ok) throw new Error((data.error && data.error.message) || ("HTTP " + response.status));
         return data;
       });
-    }).then(function (data) {
-      if (data.task_id) {
-        poll(data.task_id);
-      } else {
-        setBusy(false);
-      }
+    }).then(function () {
+      refresh();
     }).catch(function (error) {
-      setBusy(false);
       summary.className = "alert alert-danger";
       summary.textContent = {{ _('Could not start the fanfic update')|tojson }} + ": " + error.message;
     });
   }
 
+  function selectedIds() {
+    return Array.prototype.slice.call(document.querySelectorAll(".fanfic-select:checked"))
+      .map(function (input) { return Number(input.value); });
+  }
+
+  function requireSelection() {
+    var ids = selectedIds();
+    if (!ids.length) { window.alert({{ _('Select at least one book.')|tojson }}); }
+    return ids;
+  }
+
   document.getElementById("fanfic-check-all").addEventListener("click", function () {
-    startRun(null, false);
+    startRun(null, "check");
   });
   document.getElementById("fanfic-update-all").addEventListener("click", function () {
-    if (window.confirm({{ _('Rewrite every candidate book, even when no new chapters were found?')|tojson }})) {
-      startRun(null, true);
-    }
+    startRun(null, "update");
   });
   document.getElementById("fanfic-check-selected").addEventListener("click", function () {
-    var ids = selectedIds();
-    if (!ids.length) { window.alert({{ _('Select at least one book.')|tojson }}); return; }
-    startRun(ids, false);
+    var ids = requireSelection();
+    if (ids.length) startRun(ids, "check");
   });
   document.getElementById("fanfic-update-selected").addEventListener("click", function () {
-    var ids = selectedIds();
-    if (!ids.length) { window.alert({{ _('Select at least one book.')|tojson }}); return; }
-    if (window.confirm({{ _('Rewrite the selected books, even when no new chapters were found?')|tojson }})) {
-      startRun(ids, true);
-    }
+    var ids = requireSelection();
+    if (ids.length) startRun(ids, "update");
   });
   document.getElementById("fanfic-select-all").addEventListener("change", function (event) {
     Array.prototype.forEach.call(document.querySelectorAll(".fanfic-select"), function (input) {
@@ -255,8 +282,8 @@
     var button = event.target.closest("button[data-book-id]");
     if (!button) return;
     var bookId = Number(button.dataset.bookId);
-    if (button.classList.contains("fanfic-check")) startRun([bookId], false);
-    if (button.classList.contains("fanfic-update")) startRun([bookId], true);
+    if (button.classList.contains("fanfic-check")) startRun([bookId], "check");
+    if (button.classList.contains("fanfic-update")) startRun([bookId], "update");
   });
 
   refresh();
