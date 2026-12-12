@@ -1,6 +1,7 @@
 import { BookReview } from '../components/BookReview';
 import { PersonalRating } from '../components/PersonalRating';
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, Fragment } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Link, useParams, useLocation } from 'wouter';
 import {
   Copy, Download, Pencil, Star, Archive, EyeOff, Eye, Send, Highlighter, Image as ImageIcon,
@@ -44,6 +45,11 @@ import { backTarget } from '../lib/backLink';
 import { useAnnouncer } from '../lib/a11y/announcer';
 import { useMediaQuery } from '../lib/useMediaQuery';
 import { copyText } from '../lib/clipboard';
+import { fanficSiteForBook } from '../lib/fanficSites';
+import {
+  useFanficRun, useFanficRunFollow, isFanficRunFinished,
+  type FanficBookResult, type FanficMode,
+} from '../lib/fanficUpdates';
 
 /* `fetchpriority` is a plain DOM attribute. react-dom 18.3 has no knowledge of
    it, so the camelCase `fetchPriority` that @types/react declares would trip its
@@ -1296,6 +1302,11 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
   const deleteFormat = useDeleteFormat(id);
   const convertFormat = useConvertFormat(id);
   const addFormat = useAddFormat(id);
+  const queryClient = useQueryClient();
+  const fanficRun = useFanficRun();
+  const [fanficTask, setFanficTask] = useState<{ taskId: string; mode: FanficMode } | null>(null);
+  const { run: fanficStatus } = useFanficRunFollow(fanficTask?.taskId ?? null);
+  const [fanficResult, setFanficResult] = useState<FanficBookResult | null>(null);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -1322,6 +1333,42 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
     setConverting(null);
   }, [converting, conversionGone, conversionStat, conversion?.error, t]);
 
+  // Follow the check/update this page queued so its result appears inline.
+  // An applied update changes the EPUB, so refetch the book (file sizes).
+  useEffect(() => {
+    if (!fanficTask || !fanficStatus) return;
+    if (!isFanficRunFinished(fanficStatus.status)) return;
+    const result = fanficStatus.results.find((entry) => entry.book_id === Number(id)) ?? null;
+    setFanficTask(null);
+    if (fanficStatus.status === TASK_FAILED) {
+      setFanficResult(result);
+      setMsg({ ok: false, text: fanficStatus.error || t('Could not complete the action.') });
+      return;
+    }
+    if (!result) {
+      setFanficResult(null);
+      setMsg({
+        ok: false,
+        text: fanficStatus.message || t('Could not complete the action.'),
+      });
+      return;
+    }
+    if (result.status === 'failed' || result.status === 'unsupported') {
+      setFanficResult(result);
+      setMsg({ ok: false, text: result.message || t('Could not complete the action.') });
+      return;
+    }
+    if (fanficTask.mode === 'check') {
+      setFanficResult(result);
+      setMsg({ ok: true, text: result.message || fanficStatus.message });
+      return;
+    }
+    // A successful update consumes the cache; do not keep offering to apply it.
+    setFanficResult(null);
+    setMsg({ ok: true, text: result.message || fanficStatus.message });
+    void queryClient.invalidateQueries({ queryKey: ['book', String(id)] });
+  }, [fanficTask, fanficStatus, id, queryClient, t]);
+
   const formats = book?.formats.map((f) => f.format) ?? [];
   const convertOptions = book?.convert_options;
   // Sources/targets come from the server as lowercase; display them uppercased
@@ -1337,7 +1384,11 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
   // role_upload and honours the admin's "Enable Uploads" switch.
   const canUpload = canUploadBooks(me);
   const canEdit = !!me?.role?.edit;
-  if (!canDownload && !canDelete && !canUpload && !canEdit) return null;
+  // FanFicFare needs an EPUB and admin rights; the server re-checks both.
+  const fanficSite = fanficSiteForBook(book);
+  const showFanfic = !!me?.role?.admin && !!fanficSite
+    && book.formats.some((format) => format.format.toUpperCase() === 'EPUB');
+  if (!canDownload && !canDelete && !canUpload && !canEdit && !showFanfic) return null;
 
   // Keep the selected source/target normalized to lowercase option values.
   const selectedFrom = (from || sources[0] || '').toLowerCase();
@@ -1370,6 +1421,27 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
           setConverting(r.task_id ? { taskId: r.task_id, to: dst.toUpperCase(), at: Date.now() } : null);
         },
         onError: (err) => setMsg({ ok: false, text: err instanceof ApiError ? err.message : t('Convert failed.') }),
+      },
+    );
+  };
+
+  const startFanfic = (mode: FanficMode) => {
+    setMsg(null);
+    setFanficResult(null);
+    fanficRun.mutate(
+      { mode, bookIds: [Number(id)] },
+      {
+        onSuccess: (queued) => {
+          setFanficTask({ taskId: queued.task_id, mode });
+          setMsg({
+            ok: true,
+            text: mode === 'check' ? t('Checking…') : t('Applying…'),
+          });
+        },
+        onError: (err) => setMsg({
+          ok: false,
+          text: err instanceof ApiError ? err.message : t('Could not complete the action.'),
+        }),
       },
     );
   };
@@ -1447,6 +1519,26 @@ function FilesSection({ id, canAccessBook }: { id: string; canAccessBook: boolea
             <RefreshCw size={14} aria-hidden="true" focusable={false} /> {t('Convert')}
           </button>
         </form>
+      )}
+
+      {showFanfic && (
+        <div className={styles.fanficForm}>
+          <span className={styles.fileFieldLabel}>FanFicFare · {fanficSite}</span>
+          <button type="button" className={styles.fileAction}
+            onClick={() => startFanfic('check')}
+            disabled={fanficRun.isPending || !!fanficTask}>
+            <RefreshCw size={14} aria-hidden="true" focusable={false} />
+            {fanficTask?.mode === 'check' ? t('Checking…') : t('Check again')}
+          </button>
+          {fanficResult?.status === 'updated' && (
+            <button type="button" className={styles.fileAction}
+              onClick={() => startFanfic('update')}
+              disabled={fanficRun.isPending || !!fanficTask}>
+              <BookCheck size={14} aria-hidden="true" focusable={false} />
+              {fanficTask?.mode === 'update' ? t('Applying…') : t('Apply')}
+            </button>
+          )}
+        </div>
       )}
 
       {canUpload && (

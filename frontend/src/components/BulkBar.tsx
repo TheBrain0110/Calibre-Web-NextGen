@@ -1,11 +1,14 @@
 import { useState, useRef, useEffect } from 'react';
-import { Check, X, BookCopy, BookMinus, Trash2, CheckCheck, Pencil, Combine, Tag as TagIcon } from 'lucide-react';
+import { Check, X, BookCopy, BookMinus, Trash2, CheckCheck, Pencil, Combine, Tag as TagIcon, RefreshCw, BookCheck } from 'lucide-react';
 import { useBulkActions, useShelves, useMe, useMergeBooks } from '../lib/queries';
 import { useT } from '../lib/i18n';
 import { useAnnouncer } from '../lib/a11y/announcer';
 import { Spinner } from './Spinner';
 import { useShelfDrag } from './ShelfDrag';
-import { ApiError, type MetadataListMode, type MetadataUpdate } from '../lib/api';
+import { ApiError, TASK_FAILED, type MetadataListMode, type MetadataUpdate } from '../lib/api';
+import {
+  useFanficRun, useFanficRunFollow, isFanficRunFinished, type FanficMode,
+} from '../lib/fanficUpdates';
 import { bulkRemovalFailureReason } from '../lib/bulkRemoval';
 import {
   joinBulkSentences,
@@ -88,6 +91,9 @@ export function BulkBar({ ids, personalLibrary, onClear, onRetryable, onChanged,
   const me = useMe().data;
   const { markRead, addToShelf, deleteBooks, removeFromMyLibrary, setMetadata } = useBulkActions();
   const mergeBooks = useMergeBooks();
+  const fanficRun = useFanficRun();
+  const [fanficTask, setFanficTask] = useState<{ taskId: string; mode: FanficMode } | null>(null);
+  const { run: fanficStatus } = useFanficRunFollow(fanficTask?.taskId ?? null);
   const { data: shelvesData } = useShelves();
   const [shelfOpen, setShelfOpen] = useState(false);
   const shelfRef = useRef<HTMLDivElement>(null);
@@ -110,6 +116,7 @@ export function BulkBar({ ids, personalLibrary, onClear, onRetryable, onChanged,
   }, [shelfOpen]);
 
   const canDelete = canDeleteBooks(me);
+  const isAdmin = !!me?.role?.admin;
   const editableShelves = (shelvesData?.items ?? []).filter((s) => canEditShelf(me, s));
   const shelfDrag = useShelfDrag();
   const busy = !!shelfDrag?.busy || markRead.isPending || addToShelf.isPending || deleteBooks.isPending
@@ -124,6 +131,43 @@ export function BulkBar({ ids, personalLibrary, onClear, onRetryable, onChanged,
   }, [busy, onBusyChange]);
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
   const count = ids.length;
+
+  // Announce a queued check/update when its run ends. The server skips books
+  // that are not fanfic candidates, so `total` can be smaller than the
+  // selection and zero means none of them were fanfic.
+  useEffect(() => {
+    if (!fanficTask || !fanficStatus) return;
+    if (!isFanficRunFinished(fanficStatus.status)) return;
+    const mode = fanficTask.mode;
+    setFanficTask(null);
+    if (fanficStatus.status === TASK_FAILED) {
+      announce(fanficStatus.error || t('Could not complete the action.'), { assertive: true });
+      return;
+    }
+    // The worker's own summary already names the updated/unchanged/unsupported/
+    // failed counts, including "No fanfic books found" for an empty selection.
+    announce(fanficStatus.message || t('Could not complete the action.'), {
+      assertive: fanficStatus.counts.failed > 0,
+    });
+    if (mode === 'update' && fanficStatus.counts.updated > 0) {
+      onChanged?.(fanficStatus.results
+        .filter((result) => result.status === 'updated')
+        .map((result) => result.book_id));
+    }
+  }, [fanficTask, fanficStatus, announce, onChanged, t]);
+
+  const startFanfic = (mode: FanficMode) => {
+    fanficRun.mutate({ mode, bookIds: ids }, {
+      onSuccess: (queued) => {
+        setFanficTask({ taskId: queued.task_id, mode });
+        announce(t('Queued'));
+      },
+      onError: (err) => announce(
+        err instanceof ApiError ? err.message : t('Could not complete the action.'),
+        { assertive: true },
+      ),
+    });
+  };
 
   const reportAccounting = (
     result: BulkActionResult,
@@ -370,6 +414,19 @@ export function BulkBar({ ids, personalLibrary, onClear, onRetryable, onChanged,
           onClick={() => doMarkRead(false)}>
           <Check size={15} aria-hidden="true" focusable={false} /> {t('Mark unread')}
         </button>
+
+        {isAdmin && (
+          <button type="button" className={styles.action} disabled={actionsBusy || fanficRun.isPending}
+            onClick={() => startFanfic('check')}>
+            <RefreshCw size={15} aria-hidden="true" focusable={false} /> {t('Check again')}
+          </button>
+        )}
+        {isAdmin && (
+          <button type="button" className={styles.action} disabled={actionsBusy || fanficRun.isPending}
+            onClick={() => startFanfic('update')}>
+            <BookCheck size={15} aria-hidden="true" focusable={false} /> {t('Apply selected')}
+          </button>
+        )}
 
         <div className={styles.shelfWrap} ref={shelfRef}>
           <button className={styles.action} disabled={actionsBusy || editableShelves.length === 0}

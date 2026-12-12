@@ -7,4 +7,6 @@
   status. A check fetches into a cached copy and never writes the library; an
   update installs what the check already fetched instead of fetching again. An
   applied update removes the book's stale derived KEPUB and marks it changed so
-  the next Kobo sync rebuilds it.
+  the next Kobo sync rebuilds it. The same actions are on a book's detail page
+  and in the NextGen library's multi-select bar, so a check can start from where
+  the book is.
