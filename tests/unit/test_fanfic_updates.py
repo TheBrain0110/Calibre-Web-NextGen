@@ -143,6 +143,35 @@ def test_output_clean_exit_without_marker_is_unchanged():
     assert result.status == fanfic_updates.STATUS_UNCHANGED
 
 
+def test_output_file_newer_than_story_is_unchanged_with_the_reason():
+    """The "Skipping" warning means FanFicFare wrote nothing; the message must
+    say so instead of looking like a successful check."""
+    line = ("FFF: WARNING: base_writer.py(212): File(/calibre-library/A/B.epub) "
+            "Updated(2026-12-11) more recently than Story(2026-12-07) - Skipping")
+    result = fanfic_updates.parse_plugin_output(0, line, "")
+
+    assert result.status == fanfic_updates.STATUS_UNCHANGED
+    assert "more recently than Story" in result.message
+
+
+def test_plugin_command_always_overwrites_but_keeps_the_update_switch():
+    """`always_overwrite` defeats the file-date guard; -u/-U still decide
+    whether FanFicFare rewrites at all."""
+    check = fanfic_updates.plugin_command(
+        "/opt/calibre/calibre-debug", "/cache/staged.epub",
+        force=False, library_path="/calibre-library")
+    update = fanfic_updates.plugin_command(
+        "/opt/calibre/calibre-debug", "/cache/staged.epub",
+        force=True, library_path="/calibre-library")
+
+    assert "-u" in check and "-U" not in check
+    assert "-U" in update and "-u" not in update
+    for command in (check, update):
+        assert command[command.index("-o") + 1] == "always_overwrite=true"
+        assert "--library-path=/calibre-library" in command
+        assert command[-1] == "/cache/staged.epub"
+
+
 def test_output_camoufox_module_error_is_unsupported():
     result = fanfic_updates.parse_plugin_output(
         1,

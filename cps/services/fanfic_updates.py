@@ -93,6 +93,7 @@ _UNCHANGED_MARKERS = (
     "already up-to-date",
     "not updating",
     "doesn't contain any recognizable chapters",
+    "more recently than story",
 )
 _FAILED_MARKERS = (
     "no story url found in epub to update",
@@ -579,6 +580,29 @@ def _terminate_process(process):
             pass
 
 
+def plugin_command(debug_binary, epub_path, *, force=False, library_path=""):
+    """The FanFicFare command line for one run.
+
+    ``always_overwrite`` is set deliberately. Without it FanFicFare refuses to
+    write when the EPUB's file date is newer than the story's ``dateUpdated``
+    ("File(...) Updated(...) more recently than Story(...) - Skipping") and the
+    run silently reports nothing new even when the site has more chapters. That
+    is common here because a KEPUB conversion or metadata write touches the
+    file. Setting it is safe because the run only ever writes a staged copy,
+    and it does not force a rewrite: FanFicFare still decides whether there are
+    new chapters before it writes.
+    """
+    return [
+        debug_binary,
+        "--run-plugin=FanFicFare",
+        "--",
+        "--library-path=" + library_path,
+        "-U" if force else "-u",
+        "-o", "always_overwrite=true",
+        epub_path,
+    ]
+
+
 def run_plugin_update(epub_path, *, force=False, timeout=DEFAULT_UPDATE_TIMEOUT_SECONDS,
                       cancelled=None, library_path=None):
     """Run FanFicFare headlessly against ``epub_path``.
@@ -594,15 +618,8 @@ def run_plugin_update(epub_path, *, force=False, timeout=DEFAULT_UPDATE_TIMEOUT_
     if not debug_binary:
         return 127, "", "calibre-debug was not found"
 
-    switch = "-U" if force else "-u"
-    command = [
-        debug_binary,
-        "--run-plugin=FanFicFare",
-        "--",
-        "--library-path=" + library_path,
-        switch,
-        epub_path,
-    ]
+    command = plugin_command(
+        debug_binary, epub_path, force=force, library_path=library_path)
     try:
         process = subprocess.Popen(
             command,
